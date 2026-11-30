@@ -1,0 +1,16 @@
+{
+  "mode": "full",
+  "architectures": ["decoder_only", "encoder_decoder"],
+  "depths": [2, 4, 6],
+  "embedding_dim": 256,
+  "num_heads": 8,
+  "hidden_dim": 1024,
+  "batch_size": 16,
+  "epochs": 15,
+  "patience": 3,
+  "max_source_tokens": 256,
+  "max_answer_tokens": 32,
+  "llm_model": "Qwen/Qwen3-1.7B",
+  "llm_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "pipeline_size": 100
+}
