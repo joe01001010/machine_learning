@@ -17,6 +17,9 @@ OPERATING SYSTEM=WINDOWS
 */
 
 #include <stdbool.h>
+#include <limits.h>
+#include <errno.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -38,7 +41,7 @@ OPERATING SYSTEM=WINDOWS
 #define STRING_LENGTH 80
 #define CORRECT_ID "a"
 #define CORRECT_PASSCODE "b"
-#define FILE_PATH "C:\\rideshare\\"
+static int fixedMinutes = -1;
 
 typedef struct rideShare {
     double baseFare;
@@ -76,7 +79,16 @@ void getUserRideShare(RideShare **rideShareHead, RideShare **rideShareSelected, 
 void freeRemainingRideShares(RideShare** rideShareHead);
 void writeSummaryToFile(RideShare** rideShareHead, const char* categories[]);
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        char *end;
+        if (argc != 3 || strcmp(argv[1], "--test-minutes") != 0) return EXIT_FAILURE;
+        errno = 0;
+        long n = strtol(argv[2], &end, 10);
+        if (errno || end == argv[2] || *end || n < 0 || n > INT_MAX) return EXIT_FAILURE;
+        fixedMinutes = (int)n;
+    }
+    srand((unsigned)time(NULL));
     RideShare *rideShareHeadPtr = NULL;
     RideShare* rideShareSelected = NULL;
     const char* categories[] = { "1. Safety", "2. Cleanliness", "3. Comfort", "4. Test" };
@@ -103,7 +115,7 @@ int main(void) {
         */
         insertRideShare(&rideShareHeadPtr);
 
-        while (riderModeVariable) {
+        while (rideShareHeadPtr && riderModeVariable) {
             /*
             * Returns: void
             * Parameters: double pointer RideShare, double pointer RideShare, const char[]
@@ -243,7 +255,7 @@ void printRatings(const RideShare *rideShare, const char* categories[]) {
     printf("RideShare Organization %s ratings\n", rideShare->organizationName);
     puts("Survey Results");
 
-    if (rideShare->count == 0) {
+    if (rideShare->ratingsCount == 0) {
         puts("No Ratings Currently");
     }
     else {
@@ -289,7 +301,7 @@ double getValidDouble(const double min, const double max, const int sentinel) {
         numberToReturn = strtod(stringToConvert, &endOfDoublePtr);
 
         //Check if sentinel value was entered and exit loop to exit function
-        if (numberToReturn == sentinel) {
+        if (sentinel == SENTINEL_NEG1 && numberToReturn == sentinel && *endOfDoublePtr == '\0' && stringToConvert != endOfDoublePtr) {
             goodInput = true;
         }
         else {
@@ -312,7 +324,7 @@ double getValidDouble(const double min, const double max, const int sentinel) {
 
 int getRandomMinutes(double riderMiles, double min_rand_minutes_factor, double max_rand_minutes_factor) {
     //Give srand a time seed so it can generate a new value everytime the code is ran
-    srand(time(NULL));
+    if (fixedMinutes >= 0) return fixedMinutes;
     double minRandomMinutes = riderMiles * min_rand_minutes_factor;
     double maxRandomMinutes = riderMiles * max_rand_minutes_factor;
     //Formula to calculate a random number between the min and max
@@ -336,47 +348,40 @@ double calculateFare(const RideShare *rideShare, double miles, int minutes) {
 
 void printFare(double miles, int minutes, RideShare *rideShare, double fare) {
     puts("Current Ride Information");
+    puts(rideShare->organizationName);
     puts("Thanks for riding with us\n");
     puts("Rider\t\tNumber of Miles\t\tNumber of Minutes\t\tRide Fare Amount");
     printf("%d\t\t\t%.1f\t\t\t%d\t\t\t%.2f\n\n", rideShare->count, miles, minutes, fare);
 }
 
-void printSummary(RideShare** rideShareHead, const char* categories[], size_t categoriesSize) {
-    double averagesArray[SURVEY_CATEGORIES] = { 0 };
-    size_t averagesArraySize = SURVEY_CATEGORIES;
-    size_t indexRatings = SURVEY_RIDER_ROWS;
+static void printOrganizationSummary(FILE *out, const RideShare *org, const char *categories[], size_t size) {
+    fprintf(out, "%s Summary Report\n", org->organizationName);
+    if (org->count == 0) {
+        fputs("There were no rides\n", out);
+        return;
+    }
+    fputs("Rider  \tNumber of Miles     Number of Minutes    Ride Fare Amount\n", out);
+    fprintf(out, "%d\t\t%.1f\t\t%d\t\t%.2f\n", org->count, org->totalMiles, org->totalMinutes, org->totalFare);
+    if (!org->ratingsCount) {
+        fputs("No Ratings Currently\n", out);
+        return;
+    }
+    fputs("Category Rating Averages\n", out);
+    for (size_t c = 0; c < size; c++) fprintf(out, "%s\t", categories[c]);
+    fputc('\n', out);
+    for (size_t c = 0; c < size; c++) {
+        int total = 0;
+        for (int r = 0; r < org->ratingsCount; r++) total += org->ratings[r][c];
+        fprintf(out, "%.2f\t\t", (double)total / org->ratingsCount);
+    }
+    fputc('\n', out);
+}
 
-    RideShare* rideShare = *rideShareHead;
-
-    while (rideShare != NULL) {
-        if (rideShare->count == 0) {
-            printf("\n%s Summary Report\n", rideShare->organizationName);
-            puts("There were no rides");
-        }
-        else {
-            for (size_t category = 0; category < averagesArraySize; category++) {
-                for (size_t rating = 0; rating < indexRatings; rating++) {
-                    averagesArray[category] += rideShare->ratings[rating][category];
-                }
-                averagesArray[category] = averagesArray[category] / rideShare->ratingsCount;
-            }
-
-
-            printf("\n%s Summary Report\n", rideShare->organizationName);
-            puts("Rider  	Number of Miles     Number of Minutes    Ride Fare Amount");
-            printf("%d\t\t%.1f\t\t%d\t\t%.2f\n", rideShare->count, rideShare->totalMiles, rideShare->totalMinutes, rideShare->totalFare);
-
-            puts("Category Rating Averages");
-            for (size_t category = 0; category < averagesArraySize; category++) {
-                printf("%s\t", categories[category]);
-            }
-            puts("");
-            for (size_t category = 0; category < averagesArraySize; category++) {
-                printf("%.2f\t\t", averagesArray[category]);
-            }
-        }
-        rideShare = rideShare->nextRideShare;
-        puts("");
+void printSummary(RideShare **head, const char *categories[], size_t size) {
+    for (RideShare *org = *head; org; org = org->nextRideShare) {
+        putchar('\n');
+        printOrganizationSummary(stdout, org, categories, size);
+        if (!org->ratingsCount) putchar('\n');
     }
     puts("\n\nExiting RideShare Program\n");
 }
@@ -402,7 +407,8 @@ bool getChoice() {
         * Description: Because using fgets need to save the stdin as a string to convert to int. This function expects a character array, length of the array, and how it will receive input
         */
         fgets(tempChoice, STRING_LENGTH, stdin);
-        char choice = tempChoice[0];
+        removeNewline(tempChoice);
+        char choice = strlen(tempChoice) == 1 ? tempChoice[0] : 0;
 
 
         if (choice == 'y' || choice == 'Y') {
@@ -459,9 +465,10 @@ int getValidInt(int min, int max) {
         * Description: This cuntion is taking the character array as an argument, how to detect the end of the input, and
         * The base we are working in. This will then be casted to an int and stored in a variable
         */
-        rating = (int)strtol(stringToConvert, &endOfLongPtr, 10);
+        long parsed = strtol(stringToConvert, &endOfLongPtr, 10);
+        rating = parsed >= min && parsed <= max ? (int)parsed : 0;
 
-        if (rating >= 1 && rating <= 5) {
+        if (endOfLongPtr != stringToConvert && *endOfLongPtr == '\0' && rating >= min && rating <= max) {
             goodRating = true;
         }
         else {
@@ -473,7 +480,7 @@ int getValidInt(int min, int max) {
 
 void removeNewline(char *array) {
     //Checking if the last index of the string length is newline, and changing it to null terminator
-    if (array[strlen(array) - 1] == '\n') {
+    if (*array && array[strlen(array) - 1] == '\n') {
         array[strlen(array) - 1] = '\0';
     }
 }
@@ -485,7 +492,7 @@ bool riderMode(RideShare *rideShare, const char* categories[]) {
     int riderMinutes = 0;
     double riderFare = 0;
 
-    if (rideShare->count < SURVEY_RIDER_ROWS) {
+    {
         /*
         * Returns: void
         * Parameters: pointer RideShare, char[][]
@@ -507,6 +514,9 @@ bool riderMode(RideShare *rideShare, const char* categories[]) {
             if (adminLoginResult) {
                 riderMode = false;
             }
+        }
+        else if (rideShare->count >= SURVEY_RIDER_ROWS) {
+            puts("Not enough room for another rider.");
         }
         else {
             /*
@@ -563,9 +573,7 @@ bool riderMode(RideShare *rideShare, const char* categories[]) {
             }
         }//End else if rider input is not sentinel value
     }//End (rideShare->count < SURVEY_RIDER_ROWS)
-    else {
-        puts("Not enough room for another rider.");
-    }
+
     return riderMode;
 }//End Rider mode function
 
@@ -709,54 +717,20 @@ void freeRemainingRideShares(RideShare** rideShareHead)
     *rideShareHead = NULL;
 }
 
-void writeSummaryToFile(RideShare** rideShareHead, const char* categories[]) {
-    RideShare* currentRideShare = *rideShareHead;
-    double averagesArray[SURVEY_CATEGORIES] = { 0 };
-    size_t averagesArraySize = SURVEY_CATEGORIES;
-    size_t indexRatings = SURVEY_RIDER_ROWS;
-
-    while (currentRideShare != NULL) {
-        FILE* currentRideShareFile = NULL;
-        char filePath[STRING_LENGTH] = FILE_PATH;
-        /*
-        * Returns: void
-        * Parameters: char*destingation,. const char *source
-        * Description: Thsi function joins two strings into one string and makes them the first variable
-        */
-        strcat(filePath, currentRideShare->organizationName);
-        strcat(filePath, ".txt");
-
-        if ((currentRideShareFile = fopen(filePath, "w")) == NULL) {
+void writeSummaryToFile(RideShare **head, const char *categories[]) {
+    for (RideShare *org = *head; org; org = org->nextRideShare) {
+        char name[STRING_LENGTH + sizeof(".txt")];
+        if (strpbrk(org->organizationName, "/\\:")) {
             puts("File could not be opened");
+            continue;
         }
-        else {
-            if (currentRideShare->count == 0) {
-                fprintf(currentRideShareFile, "\n%s Summary Report\n", currentRideShare->organizationName);
-                fputs("There were no rides", currentRideShareFile);
-            }
-            else {
-                for (size_t category = 0; category < averagesArraySize; category++) {
-                    for (size_t rating = 0; rating < indexRatings; rating++) {
-                        averagesArray[category] += currentRideShare->ratings[rating][category];
-                    }
-                    averagesArray[category] = averagesArray[category] / currentRideShare->ratingsCount;
-                }
-
-
-                fprintf(currentRideShareFile, "%s Summary Report\n", currentRideShare->organizationName);
-                fputs("Rider  	Number of Miles     Number of Minutes    Ride Fare Amount\n", currentRideShareFile);
-                fprintf(currentRideShareFile, "%d\t\t%.1f\t\t%d\t\t%.2f\n", currentRideShare->count, currentRideShare->totalMiles, currentRideShare->totalMinutes, currentRideShare->totalFare);
-
-                fputs("\nCategory Rating Averages\n", currentRideShareFile);
-                for (size_t category = 0; category < averagesArraySize; category++) {
-                    fprintf(currentRideShareFile, "%s\t", categories[category]);
-                }
-                fputs("\n", currentRideShareFile);
-                for (size_t category = 0; category < averagesArraySize; category++) {
-                    fprintf(currentRideShareFile, "%.2f\t\t", averagesArray[category]);
-                }
-            }
+        snprintf(name, sizeof(name), "%s.txt", org->organizationName);
+        FILE *out = fopen(name, "w");
+        if (!out) {
+            puts("File could not be opened");
+            continue;
         }
-        currentRideShare = currentRideShare->nextRideShare;
+        printOrganizationSummary(out, org, categories, SURVEY_CATEGORIES);
+        if (fclose(out) != 0) perror(name);
     }
 }

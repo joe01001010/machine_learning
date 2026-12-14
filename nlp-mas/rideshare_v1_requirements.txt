@@ -1,0 +1,11 @@
+Authenticate the administrator with ID a and passcode b. Allow at most two attempts and exit after two failures.
+Accept multiple uniquely named organizations. For each, collect base fare, per-minute price, per-mile price and minimum fare. Require complete numbers from 0.10 through 50.00 and retry invalid values.
+List organizations alphabetically; select by exact name and retry unknown names.
+Accept fractional distances from 1 to 100 miles inclusive. Retry invalid distances.
+Normally choose a random factor from 1.2 to 1.5, multiply by miles, and round down to whole minutes. The --test-minutes N option uses a supplied nonnegative integer duration instead.
+Charge the larger of minimum fare and base fare plus minutes times per-minute price plus miles times per-mile price. Display organization, miles, minutes and fare. Show money with two decimal places.
+Track each organization's completed rides, miles, minutes and fares separately. Rejected inputs and shutdown requests must not affect totals.
+After each ride offer an optional survey. Accept y or n case-insensitively and retry other responses. Require four whole scores from 1 to 5 for Safety, Cleanliness, Comfort and Test.
+Compute category averages separately per organization using only submitted surveys. Show no ratings when none exist.
+At distance -1 authenticate the administrator. On successful authentication stop rider processing, show every organization's summary in alphabetical order and exit cleanly, including after five rides.
+Write each organization's summary in <organization>.txt in the current directory. Include ride totals and rating averages or the no-ratings indication. Preserve the existing console wording and order.

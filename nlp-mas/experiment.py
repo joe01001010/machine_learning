@@ -78,6 +78,8 @@ class Config:
     review_requirements: bool = False
     requirements_only: bool = False
     calculator_basic_reference: bool = False
+    shared_model: str | None = None
+    test_seed_first: bool = False
 
 
 class Experiment:
@@ -96,6 +98,8 @@ class Experiment:
 
         if config.max_repairs < 0:
             raise ValueError('max_repairs cannot be negative')
+        if config.test_seed_first and not config.seed_dir:
+            raise ValueError('--test-seed-first requires --seed-dir')
 
         if config.python_entry_function and (config.language != 'python' or not config.python_entry_function.isidentifier()):
             raise ValueError('python-entry-function requires Python and a valid function name')
@@ -148,6 +152,7 @@ class Experiment:
             'max_tokens': config.max_tokens, 'temperature': 0,
             'review_requirements': self.review_requirements, 'requirements_only': config.requirements_only,
             'agent_transport': 'http' if transport is None else 'injected',
+            'test_seed_first': config.test_seed_first, 'shared_model': config.shared_model,
             'calculator_reference': config.calculator_reference,
             'calculator_basic_reference': config.calculator_basic_reference,
             'python_entry_function': config.python_entry_function,
@@ -298,9 +303,12 @@ class Experiment:
             # cannot be mistaken for additional customer requirements or quotes.
             if mode not in ('requirements', 'requirements_review'):
                 state['interface'] = self.interface()
-            body = {'model': role, 'messages': [{'role': 'user', 'content': json.dumps(state)}],
+            body = {'model': self.config.shared_model or role, 'messages': [{'role': 'user', 'content': json.dumps(state)}],
                     'tools': [definition for definition, _ in current], 'tool_choice': 'required',
                     'parallel_tool_calls': False, 'temperature': 0, 'max_tokens': self.config.max_tokens}
+            if self.config.shared_model:
+                instructions = (BASE / 'prompts' / f'{role}.txt').read_text(encoding='utf-8')
+                body['messages'].insert(0, {'role': 'system', 'content': instructions})
             self.model_calls += 1
             call_started = time.perf_counter()
             try:
@@ -924,18 +932,26 @@ class Experiment:
             allow_questions=not (execution['execution_status'] == 'COMPLETED' and not execution['output_truncated']))
         return decision
 
+    def additional_feedback(self, snapshot, row):
+        return []
+
     def build_and_test(self):
         print('Designing and freezing tests...', flush=True)
         self.design_tests()
         feedback = []
         for number in range(self.config.max_repairs + 1):
-            summary = self.coding(number, feedback)
+            if self.config.test_seed_first and number == 0:
+                stage = 'seed'
+                summary = 'Evaluating the supplied source before any coder edits.'
+            else:
+                stage = 'repair' if number else 'implementation'
+                summary = self.coding(number, feedback)
             hashes = self.hashes(self.app)
             folder = self.root / 'rounds' / f'{number:03d}'
             snapshot = folder / 'source'
             shutil.copytree(self.app, snapshot)
             build = self.build(snapshot)
-            row = {'round': number, 'summary': summary, 'source_sha256': hashes,
+            row = {'round': number, 'source_stage': stage, 'summary': summary, 'source_sha256': hashes,
                    'build': build, 'tests': []}
             self.report['rounds'].append(row)
             self.save(f'rounds/{number:03d}/build.json', build)
@@ -978,12 +994,15 @@ class Experiment:
                             'actual_exit_code': executions[0]['return_code'], 'assessment': assessment,
                             'model_assessment': result['verdict']})
                     print(f'  {test["test_case_id"]}: {result["verdict"]["verdict"]}', flush=True)
+            feedback = self.additional_feedback(snapshot, row) + feedback
+            needs_clarification = any(item.get('assessment', {}).get('verdict') == 'INCONCLUSIVE' for item in feedback)
+            row['returned_to_coder'] = bool(feedback) and not needs_clarification and number < self.config.max_repairs
             self.save(f'rounds/{number:03d}/summary.json', row)
             if not feedback:
                 status = 'PASS'
                 reason = 'Every frozen test passed on the final source version; this is not exhaustive verification.'
                 break
-            if any(item.get('assessment', {}).get('verdict') == 'INCONCLUSIVE' for item in feedback):
+            if needs_clarification:
                 status, reason = 'NEEDS_USER', 'Resolve unclear test criteria or incomplete execution evidence.'
                 self.report['questions'].append({'question': reason, 'details': feedback})
                 break
@@ -1002,8 +1021,9 @@ class Experiment:
                     url = endpoint.rsplit('/v1/', 1)[0] + '/v1/models'
                     with urllib.request.urlopen(url, timeout=10) as response:
                         models = json.load(response)
-                    if role not in [m['id'] for m in models['data']]:
-                        raise RuntimeError(f'{role} endpoint serves a different role')
+                    model_id = self.config.shared_model or role
+                    if model_id not in [m['id'] for m in models['data']]:
+                        raise RuntimeError(f'{role} endpoint does not serve {model_id}')
                     self.use_tokenize |= any('max_model_len' in model for model in models['data'])
                     servers.append({'role': role, 'endpoint': endpoint, 'models': models})
                 self.save('server_models.json', servers)
@@ -1023,6 +1043,16 @@ class Experiment:
         self.report.update(status=status, reason=reason, finished_at=now(), model_calls=self.model_calls,
                            requirements=self.requirements, test_count=len(self.tests))
         self.save('report.json', self.report)
+        if self.config.test_seed_first and self.config.calculator_basic_reference and self.entrypoint == 'compute.py':
+            try:
+                from grade_calculator_v1 import grade_run
+                grades = grade_run(self)
+                for score in grades['rounds']:
+                    print(f"Independent calculator checks, round {score['round']} ({score['source_stage']}): "
+                          f"{score['passed']}/{score['total']} passed", flush=True)
+            except Exception as exc:
+                self.save('independent_grades_error.json', {'error': f'{type(exc).__name__}: {exc}'})
+                print(f'Independent calculator grading failed: {exc}', flush=True)
         # Reporting is offline and must not replace the pipeline's outcome.
         try:
             from research_metrics import generate
@@ -1048,6 +1078,8 @@ def main():
     parser.add_argument('--language', choices=['python', 'c'], default='python')
     parser.add_argument('--entrypoint')
     parser.add_argument('--seed-dir', type=Path)
+    parser.add_argument('--test-seed-first', action='store_true',
+                        help='Grade the supplied source on the frozen tests before requesting repairs')
     parser.add_argument('--review-requirements', action='store_true',
                         help='Require verifier approval of each source block before freezing requirements')
     parser.add_argument('--requirements-only', action='store_true',
@@ -1065,13 +1097,21 @@ def main():
     calculator_profiles.add_argument('--calculator-basic-reference', action='store_true',
                                      help='Compute expected results for the initial integer-operand calculator scope')
     parser.add_argument('--python-entry-function', help='Use the fixed launcher to call this generated Python function, e.g. main')
-    parser.add_argument('--endpoints', nargs=4, default=Config('', Path('.')).endpoints)
+    servers = parser.add_mutually_exclusive_group()
+    servers.add_argument('--endpoints', nargs=4, default=Config('', Path('.')).endpoints)
+    servers.add_argument('--shared-endpoint', help='Chat completions URL shared by all four roles')
+    parser.add_argument('--shared-model', help='Model ID served by the shared endpoint')
     args = parser.parse_args()
     prompt = args.prompt_file.read_text(encoding='utf-8-sig') if args.prompt_file else args.prompt
     if prompt is None:
         prompt = input('Describe the application you want the agents to build: ')
 
     options = vars(args)
+    shared_endpoint = options.pop('shared_endpoint')
+    if bool(shared_endpoint) != bool(args.shared_model):
+        parser.error('--shared-endpoint and --shared-model must be supplied together')
+    if shared_endpoint:
+        options['endpoints'] = [shared_endpoint] * len(ROLES)
     options.pop('prompt_file')
     options['prompt'] = prompt
 

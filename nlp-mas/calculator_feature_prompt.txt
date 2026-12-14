@@ -1,0 +1,1 @@
+Choose one useful new feature for this calculator. Decide what it should do, specify its observable requirements, design acceptance tests, and implement it. Preserve existing working behavior. Use test results to revise your work. Record your decisions and any failures.

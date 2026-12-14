@@ -41,6 +41,7 @@ class ResearchMetricsTests(unittest.TestCase):
         self.assertEqual(test['valid_test_rate']['value'], .5)
         verification = m['agents']['verification-engineer']['quality']
         self.assertEqual(verification['confusion_matrix'], {'tp': 1, 'fp': 1, 'fn': 1, 'tn': 0})
+        self.assertEqual(verification['accuracy']['value'], 1/3)
         self.assertEqual(verification['false_pass_rate']['value'], 1/3)
         self.assertEqual(verification['abstention_rate']['value'], .25)
         self.assertFalse(m['system']['independent_task_success'])
@@ -73,11 +74,48 @@ class ResearchMetricsTests(unittest.TestCase):
         requirements = feedback['requirements_review']
         self.assertEqual(requirements['reviews'], 4)
         self.assertEqual(requirements['revise_decisions'], 3)
+        self.assertEqual(requirements['kickbacks_by_unit'], {'block-001': 1, 'block-002': 2})
         self.assertEqual(requirements['revision_acceptance_rate']['value'], .5)
         tests = feedback['test_plan_review']
         self.assertEqual(tests['reviews'], 1)
         self.assertIsNone(tests['revision_acceptance_rate']['value'])
         self.assertIn('Accepted after revision', (self.root/'metrics.html').read_text())
+
+    def test_seeded_grades_distinguish_first_fix_from_final_and_deduplicate_returns(self):
+        plan = [{'requirement_id': 'R001', 'test_case_id': f'R001-T{i}'} for i in range(2)]
+        write(self.root/'test_plan.json', {'tests': plan})
+        rounds = []
+        for number, matches in enumerate([[False, False], [True, False], [True, True]]):
+            cases = [{**test, 'execution': {'execution_id': f'{number}-{i}', 'host_match': passed},
+                      'verdict': {'verdict': 'PASS' if passed else 'FAIL'}}
+                     for i, (test, passed) in enumerate(zip(plan, matches))]
+            rounds.append({'source_stage': 'seed' if number == 0 else 'repair',
+                           'build': {'success': True}, 'tests': cases})
+        report = {'requirements': [{'requirement_id': 'R001'}], 'rounds': rounds}
+        write(self.root/'report.json', report)
+        grade = generate(self.root)['grading']
+        self.assertEqual(grade['a1']['value'], .5)
+        self.assertEqual(grade['accuracy']['value'], 1)
+        self.assertEqual(grade['seed_accuracy']['value'], 0)
+        self.assertEqual(grade['first_fix_success']['value'], 0)
+        self.assertEqual(grade['code_kickbacks'], {'R001': 2})
+        rounds.pop()
+        rounds[-1]['tests'].pop()
+        write(self.root/'report.json', report)
+        partial = collect(self.root)['grading']
+        self.assertIsNone(partial['a1']['value'])
+        self.assertIsNone(partial['first_fix_success']['value'])
+        self.assertEqual(partial['code_kickbacks'], {'R001': 1})
+
+    def test_dashboard_shows_independent_scores_separately_from_agent_tests(self):
+        self.fixture()
+        scores = [{'round': 0, 'source_stage': 'seed', 'passed': 3, 'total': 18, 'case_accuracy': 3/18},
+                  {'round': 1, 'source_stage': 'repair', 'passed': 18, 'total': 18, 'case_accuracy': 1}]
+        write(self.root/'independent_grades.json', {'rounds': scores})
+        self.assertEqual(generate(self.root)['independent_suite_scores'], scores)
+        html = (self.root/'metrics.html').read_text(encoding='utf-8')
+        for expected in ('Independent calculator suite', 'Frozen agent test suite', '3/18', '16.7%', '18/18'):
+            self.assertIn(expected, html)
 
     def test_requirements_only_outcomes_are_separate_from_full_pipeline(self):
         self.fixture()

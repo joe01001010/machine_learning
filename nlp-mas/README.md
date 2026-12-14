@@ -4,6 +4,22 @@ Give the system a customer prompt. Four separate local model servers turn it int
 
 `experiment.py` is the build-and-repair workflow. `validate_requirements.py` is the earlier calculator-validation workflow; it uses a different role arrangement and does not implement this build loop.
 
+## Run all four roles on one GPU
+
+From `nlp-mas` in the WSL serving environment, start one tool-capable model with its original chat template. The controller supplies each role's instructions per request.
+
+```bash
+vllm serve Eslzzyl/Qwen3-4B-Instruct-2507-AWQ --served-model-name builder --enable-auto-tool-choice --tool-call-parser hermes --max-model-len 8192
+```
+
+In another WSL terminal in the same directory, run:
+
+```bash
+python experiment.py --shared-endpoint http://localhost:8000/v1/chat/completions --shared-model builder --review-requirements --prompt "Build a Python CLI that takes two integer arguments and prints their sum."
+```
+
+To update existing software, add `--seed-dir PATH` and `--entrypoint main.py` and describe the change. The run directory printed at completion contains the edited application in `app/`, the accepted requirements in `requirements.json`, the frozen tests in `test_plan.json`, and execution evidence under `rounds/`. Use a previous run's `app/` as the seed for a follow-up request.
+
 ## Demo the feedback loops
 
 From the project directory in WSL, run the deterministic demo in an environment with Python, jsonschema, and GCC.
@@ -160,16 +176,25 @@ Only complete drafts enter normal submission checks. The independent reviewer th
 
 Draft events are archived at `test_drafts/Rnnn/attempt-N/eventNNN.json`. The run saves its `test_drafts.py` helper and records its hash in `test_drafting_protocol.json`. This fallback uses the same experiment command and model servers, with no model restart. An earlier INCOMPLETE run stays incomplete; a retry creates a separate run and must establish its own results.
 
+## Reproduce the rideshare grading
+
+The rideshare evaluation uses GCC in WSL and the shared `builder` endpoint. Generate reviewed requirements with `experiment.py --language c --requirements-only --prompt-file rideshare_v1_requirements.txt --shared-endpoint http://127.0.0.1:8000/v1/chat/completions --shared-model builder` using the serving environment's Python. Then run `python run_rideshare_v1.py PATH_TO_INTAKE_RUN`. Each new run grades the current `rideshare_v1/rideshare.c` as its seed. A saved `--frozen-plan PATH` reuses the same inputs and expectations. An optional `--candidate PATH` supplies an explicitly supervisor-assisted second repair.
+
+The program accepts `--test-minutes N` for deterministic sessions. Omitting it enables normal randomized travel times. To run the separate CLI and file checks on each archived version and the current project, use `python grade_rideshare_v1.py PATH_TO_BUILD_RUN --project rideshare_v1`.
+
 ## Run the original calculator evaluation
 
-Use the basic reference for the original seeded calculator and its integer-operand prompt.
+With the shared model server running, launch the unattended evaluation from the project's WSL environment.
 
 ```bash
-python experiment.py --language python --entrypoint main.py --seed-dir calculator_v1 \
-  --prompt-file calculator_v1_prompt.txt --calculator-basic-reference
+bash run_calculator_v1.sh
 ```
 
-In this mode, the test engineer supplies one arithmetic expression as the only command-line argument. The controller independently computes exact expected output, supplies empty stdin, and archives the result in `test_reference/`. The verifier still reviews coverage before tests freeze. The basic profile extracts the product requirements above the `Examples of required behavior:` heading. The full prompt remains available to test design and review. The basic reference uses SymPy in the controller environment. It covers integer operands, parentheses, and binary addition, subtraction, multiplication, and division with terminating decimal results. Out-of-scope inputs are rejected during test drafting. The full calculator specification uses the separate profile below.
+The launcher reads `calculator_v1_prompt.txt`, copies the supplied `calculator_v1/` sources, and runs their public CLI through `compute.py`. The agents review requirements and freeze a test plan before measuring the unedited seed. Failed cases go back to the coder, and each repair runs against the same tests. To point the launcher at another local model, set `MODEL_ENDPOINT` and `MODEL_ID`.
+
+Open `results/calculator_v1/<run-id>/metrics.html` for the scores. A1 is the fraction of frozen cases the first coder submission passes. Accuracy measures the latest evaluated version. First fix success requires passing the entire frozen suite on the first repair. Kickbacks are counted at requirements review, test review, and code repair. Each saved version also runs 18 independent CLI checks, including exact output formatting and arithmetic precision. The report links to individual outcomes in `independent_grades.json`. Revised source is in the run's `app/` directory.
+
+The test engineer supplies expressions as individual command-line arguments. The controller computes exact expected output using SymPy and archives it in `test_reference/`. The basic profile extracts product requirements above the `Examples of required behavior:` heading. The full prompt is available during test design and review. This evaluation covers integer operands, parentheses, and the four binary arithmetic operators for terminating decimal results.
 
 The terminal prints rejected review feedback and the requirement ID. Inspect `test_design/RNNN/proposal-N.json` and the matching `review-N.json` in the run directory to compare a proposal with its review.
 
@@ -304,3 +329,90 @@ Reports include a snapshot and SHA-256 of the reporting code. The aggregate is a
 snapshot of sibling directories containing `report.json`, not a curated benchmark;
 keep separate result directories for distinct research conditions or exclude pilot
 runs when preparing the final study.
+
+### Autonomous rideshare repair
+
+From this directory in WSL, serve a local model under the alias `local-coder`
+on port 8006. The experiment below starts with the original archived C source
+and reuses the agent-generated requirements and 15 frozen sessions.
+
+```bash
+python agent_only_trial.py results/rideshare_v1/20261205T195751Z-6873de0f --edit-mode interface --rounds 24
+python report_local_repair.py results/rideshare_v1/YOUR_RUN_ID --local-baseline results/rideshare_v1/20261206T024450Z-5becc3d4
+```
+
+The runner prints the new run directory. The model receives the current source,
+requirements, compiler output and selected failure excerpts. It quotes the C
+lines to change and writes the replacement. Traced mode replays a failed session
+with Linux `ltrace` and `addr2line` to identify the statements that emitted
+nearby output. Interface mode adds a local review of declarations, definitions
+and direct calls. GCC checks the coder's draft and the reviewer's edits before
+the combined submission is graded. Both versions and the compiler diagnostics
+are stored under `interface_reviews/`. Use `--edit-mode traced` to reproduce
+the previous condition. Each submitted source is compiled and graded, including submissions that the controller later
+discards. The retained version must preserve passing cases and pass the local
+shortcut review. Seven additional checks evaluate the retained version after
+selection. The application copies, test plan, model requests and per-round
+evidence live under the run directory. The report command requires Matplotlib
+and ReportLab and writes the PDF, slide figure and grading tables to `publication/`.
+
+To use a different local service, pass `--endpoint` with its full
+chat-completions URL and `--model` with its served model name. For a
+function-scoped run, choose `--edit-mode function`.
+
+To continue from a completed run, pass its results directory as the baseline
+and add `--from-retained --edit-mode interface --rounds 24`. The new archive
+starts from the retained source and reuses the frozen tests. Its grader counts
+additional rounds from zero and records the parent run for cumulative metrics.
+Run `report_local_repair.py` on the new archive to render the continuation report.
+
+Once the retained copy passes all frozen sessions, use `independent_repair.py PARENT_RUN`
+to expose failing independent checks to the local agents. It grades both suites
+on every submission and stores the new copies and decisions in a separate run.
+Use `report_paired_repair.py NEW_RUN` for the two-suite report.
+
+The measured setup served `cyankiwi/Qwen3.5-9B-AWQ-4bit` with the following
+command in the WSL `nlp-mas-serving` environment on the RTX 5080. The model
+served all local roles, sharing one GPU.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 FLASHINFER_CUDA_ARCH_LIST=12.0
+vllm serve cyankiwi/Qwen3.5-9B-AWQ-4bit --language-model-only --reasoning-parser qwen3 --host 127.0.0.1 --port 8006 --served-model-name local-coder --gpu-memory-utilization 0.48 --max-model-len 12288 --kv-cache-memory-bytes 680000000 --attention-backend TRITON_ATTN --max-num-batched-tokens 384 --enforce-eager --max-num-seqs 1
+```
+# Agent-chosen calculator feature
+
+From the `nlp-mas` directory in WSL, run the following with the project Python environment and the local vLLM services on ports 8006 and 8000.
+
+```bash
+python calculator_feature_loop.py
+```
+
+The default seed is the archived 18/18 calculator. The product, test, diagnostic and coding roles use port 8006. A separate request to that model reviews execution traces. The design and final implementation reviewer uses port 8000. The product agent receives the seed source and `calculator_feature_prompt.txt` and chooses the feature. The test agent writes CLI cases. A local reviewer can send them back before the controller freezes them. The controller checks that at least one expected success exposes missing behavior on the seed.
+
+During test design the agent labels each case as new behavior or preservation. The reviewer judges the proposed new expectations against the requirements before seeing any corresponding seed executions. A preservation case takes its expected stdout and exit code from the seed. An empty defect list approves the plan; a concrete test or coverage defect returns it to the tester. Once the plan freezes, the coder receives the observed failures. Use `--resume-design PATH_TO_RUN` to continue a run interrupted during acceptance design with the same seed and product decision.
+
+The coder receives the requirements, frozen cases and observed failures. Each source submission runs against the feature cases and 18 fixed regression cases. A passing submission goes to the local reviewer, who can return it for further work. A run ends on approval or after the configured budget (six source submissions by default). Use `--seed`, `--prompt-file` or `--submissions` to change those inputs.
+
+Each run uses its own directory in `results/calculator_features`. Read `feature_report.md` for the outcome, `feature.json` and `frozen_plan.json` for the decisions, and `rounds/` for source snapshots and test evidence. The controller retains the best graded copy in `app/`. More regression passes take priority, followed by more acceptance passes, then the latest tie. It archives lower-scoring submissions before restoring the retained copy.
+
+Use `--resume-coding PATH_TO_FAILED_RUN` for another batch with the identical frozen plan. The controller selects the best checkpoint unless you specify `--resume-round N`. Round zero regrades the seed. Count a changed program only when the attempt has a saved grade. A blocked attempt has a `submission_error.json` instead.
+
+Before editing, the controller replays every failed input with a Python line tracer on an isolated copy. The local diagnostician must identify an executed statement and explain the mismatch. Where the trace shows a numeric return carried into the caller and consistent with the actual output, the controller compares it with the expected display at its stated precision. Integer comparisons are exact. It rejects blame on an earlier statement when the returned value already agrees with the target, and blame solely on a later statement when the returned value already disagrees. This is a check on the location of a discrepancy, not a proof of its cause. For other traces the reviewer evaluates the execution evidence without that inference.
+
+The local reviewer must confirm both factual consistency and causal support for each diagnosis. Missing evidence, a replay mismatch or a rejected diagnosis blocks editing. See `rounds/NNN/traces/` for the observations and decisions. The `trace_gate.json` file records accepted diagnoses and their source hashes. The controller can reuse a review only for identical source and failure records. The coder chooses the files and supplies their full contents. The controller grades those files together as one submission.
+
+After an event fails the numeric check, the next diagnostic request offers only event IDs consistent with that same check. The model still sees the full captured execution and chooses the cause. For vLLM 0.29.0 on the local Qwen3.5 server, adding `--structured-outputs-config '{"backend":"xgrammar","disable_any_whitespace":true}'` to the WSL launch command prevents the decoder from spending a response budget on whitespace between JSON fields.
+
+The reviewer sees the same output comparison as the grader. The acceptance suite ignores one terminal line ending. The regression suite requires the final line ending. The reviewer checks explicit claims about expected and observed values and looks for an already incorrect value in the locals immediately before its use. Each comparison records the first different character at a zero-based index and, for plain decimal numbers, the number of displayed fractional digits. The controller checks explicit claims about those quantities in both the diagnosis and an approving review. The raw outputs remain in each grade. These checks can catch contradictions in recorded values and event order. A local model still judges the rest of the explanation and can make mistakes.
+
+After a rollback the coder receives the discarded changes and their failed checks. If a graded edit stalls or loses ground, an additional local model request checks the next proposed plan against passing and failing examples. See `strategy_review.json` in that attempt's folder. The coder supplies the application source. The controller does not change the frozen cases.
+
+For a coding continuation with preservation cases, the controller looks up the original source in the same artifact pool. It checks the frozen plan throughout the ancestry and verifies the original seed against its manifest. When available, the pre-feature versions of the files chosen by the coder serve as read-only references. The active source still comes from the selected graded checkpoint. See `preservation_reference.json` for the reference directory and hashes.
+
+When the local plan reviewer can compare a prior graded version that passed a currently failing check, `checkpoint_comparison.json` records the changed files and which checks passed only on each side. The reviewer and coder see that evidence together. Only the coder writes a proposed application file. Replies containing multiple code blocks or commentary surrounding a fenced program go back to the coder before any edits are applied.
+
+For versions that pass different subsets, another local request reviews the requirements independently. It sees the frozen cases, their original purposes and which version passed each disputed case without implementation details. The controller saves the recommendation to `contract_review.json` and reuses it while the case assignments are unchanged. If the two versions cover the whole suite between them, the local coder considers both implementations together and writes a single proposed file for each selected path. A pass still requires one graded source to satisfy all checks and pass the local implementation review.
+
+Before combining two versions the local reviewer must apply the proposed rule independently to each disputed input without seeing the comparison table. The controller checks its selections against the recorded grades. A swapped, missing or unclear assignment returns the rule for reconsideration before the coder can edit. See `strategy_review.json` for the selections and conflicts.
+
+The coder uses the approved traces to choose the files. For complementary versions, the final coding request includes both files, the observed case outcomes and the local analyst's rule. It asks the coder to implement the rule explicitly and preserve the shared behavior. The controller supplies no application code and never selects a version at test time. Each grade comes from running a single source snapshot on both suites.

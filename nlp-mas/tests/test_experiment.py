@@ -316,6 +316,20 @@ class ExperimentTests(unittest.TestCase):
     def experiment(self, transport, **options):
         return Experiment(Config(prompt=PROMPT, output=self.output, **options), transport=transport)
 
+    def test_seed_is_graded_before_coder_receives_first_repair(self):
+        seed = Path(self.temp.name) / 'seed'
+        seed.mkdir()
+        (seed / 'main.py').write_text(BROKEN)
+        team = ScriptedTeam(program=CORRECT)
+        report = self.experiment(team, seed_dir=seed, test_seed_first=True).run()
+        self.assertEqual(report['status'], 'PASS', report)
+        baseline, repaired = report['rounds']
+        self.assertEqual([baseline['source_stage'], repaired['source_stage']], ['seed', 'repair'])
+        self.assertTrue(baseline['returned_to_coder'])
+        self.assertTrue(all(not t['execution']['host_match'] for t in baseline['tests']))
+        self.assertTrue(team.last_feedback)
+        self.assertEqual((seed / 'main.py').read_text(), BROKEN)
+
     def test_failed_build_is_repaired_and_all_unchanged_tests_are_rerun(self):
         team = ScriptedTeam()
         exp = self.experiment(team)

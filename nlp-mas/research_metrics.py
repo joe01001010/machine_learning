@@ -79,9 +79,57 @@ def review_progress(root, folder, unit):
         elif name in revised:
             accepted_after_revision.add(name)
     counts = Counter(decision for _, _, decision in reviews)
+    kickbacks = Counter({name: 0 for name, _, _ in reviews})
+    kickbacks.update(name for name, _, decision in reviews if decision == 'REVISE')
     return {'reviews': len(reviews), 'revise_decisions': counts['REVISE'],
+            'kickbacks_by_unit': dict(sorted(kickbacks.items())),
             'revision_acceptance_rate': rate(len(accepted_after_revision), len(revised),
                 'archived agent reviews', f'{unit} accepted after revision / {unit.lower()} marked for revision.')}
+
+
+def frozen_accuracy(row, test_ids):
+    source = 'Host comparison against frozen test expectations'
+    if row is None or not test_ids:
+        return rate(0, 0, source, 'No version or frozen tests available.')
+    if not row['build']['success']:
+        return rate(0, len(test_ids), source, 'Build failed, so the version satisfies zero frozen cases.')
+    completed = {t['test_case_id']: t['execution'] for t in row.get('tests', []) if t.get('execution')}
+    if set(completed) != test_ids or any(e.get('execution_status') == 'LAUNCH_ERROR' for e in completed.values()):
+        return rate(0, 0, source, 'The host did not execute the complete frozen suite.')
+    return rate(sum(e['host_match'] for e in completed.values()), len(test_ids), source)
+
+
+def grading_report(rounds, test_ids, req_ids, feedback):
+    submissions = [r for r in rounds if r.get('source_stage') != 'seed']
+    seed = next((r for r in rounds if r.get('source_stage') == 'seed'), None)
+    first_repair = rounds[1] if len(rounds) > 1 else None
+    first_repair_grade = frozen_accuracy(first_repair, test_ids)
+    repair_success = None
+    if first_repair_grade['value'] is not None:
+        if first_repair_grade['value'] < 1:
+            repair_success = False
+        elif all(t.get('verdict') for t in first_repair.get('tests', [])):
+            repair_success = all(t['verdict']['verdict'] == 'PASS' for t in first_repair['tests'])
+    code_returns = Counter({rid: 0 for rid in sorted(req_ids)})
+    for index, row in enumerate(rounds):
+        if row.get('returned_to_coder', index + 1 < len(rounds)):
+            failed = set()
+            for test in row.get('tests', []):
+                assessment = test.get('controller_assessment') or test.get('verdict') or {}
+                if test.get('requirement_id') and assessment.get('verdict') == 'FAIL':
+                    failed.add(test['requirement_id'])
+            code_returns.update(failed)
+    return {
+        'a1': frozen_accuracy(submissions[0] if submissions else None, test_ids),
+        'accuracy': frozen_accuracy(rounds[-1] if rounds else None, test_ids),
+        'seed_accuracy': frozen_accuracy(seed, test_ids),
+        'first_fix_success': rate(int(repair_success is True), int(repair_success is not None),
+            'Host build, frozen tests and recorded verifier decisions',
+            'Whether the first evaluated repair passes the whole suite.'),
+        'requirement_draft_kickbacks': feedback['requirements_review']['kickbacks_by_unit'],
+        'test_plan_kickbacks': feedback['test_plan_review']['kickbacks_by_unit'],
+        'code_kickbacks': dict(code_returns),
+    }
 
 
 def transport_kind(root, manifest):
@@ -186,6 +234,7 @@ def collect(root, labels=None):
         tn += not bad and verdict == 'PASS'
     vq.update(prf(tp, fp, fn, 'independent execution labels; FAIL is positive; abstentions excluded'))
     vq['confusion_matrix'] = dict(tp=tp, fp=fp, fn=fn, tn=tn)
+    vq['accuracy'] = rate(tp + tn, tp + fp + fn + tn, 'Independent execution labels for decisive verifier verdicts')
     vq['false_pass_rate'] = rate(false_passes, wrong_executions, 'independent labeled executions', 'Incorrect executions labeled PASS / incorrect executions with a recorded verdict.')
     vq['abstention_rate'] = rate(abstentions, labeled, 'independent labeled verdicts')
     seconds = None
@@ -201,10 +250,16 @@ def collect(root, labels=None):
         'requirements_review': review_progress(root, 'requirements_review', 'Source blocks'),
         'test_plan_review': review_progress(root, 'test_design', 'Test plans'),
     }
+    independent = read(root/'independent_grades.json', {})
+    independent_scores = [{key: row[key] for key in ('round', 'source_stage', 'passed', 'total', 'case_accuracy')}
+                          for row in independent.get('rounds', [])]
     return {'schema_version': 1, 'application': manifest.get('language', 'unknown') + ':' + manifest.get('entrypoint', 'unknown'),
         'requirements_only': requirements_only, 'agent_transport': transport_kind(root, manifest),
         'run_id': root.name, 'status': report.get('status', 'UNFINISHED'),
         'reason': report.get('reason'), 'elapsed_seconds': seconds, 'agents': agents, 'feedback': feedback,
+        'grading': grading_report(rounds, test_ids, req_ids, feedback),
+        'independent_suite_scores': independent_scores,
+        'continuation': read(root/'continuation.json', None) if (root/'continuation.json').exists() else None,
         'system': {'pipeline_success': None if requirements_only else passed,
             'requirements_only_success': passed if requirements_only else None,
             'independent_task_success': labels.get('task_success'),
@@ -229,13 +284,47 @@ def dashboard(metrics, summary):
     transport = {'http': 'Live model responses', 'injected': 'Injected role responses'}.get(
         metrics['agent_transport'], 'Response source unrecorded')
     feedback = metrics['feedback']
+    grade = metrics['grading']
+    grading_rows = [
+        ('Seed accuracy', 'seed_accuracy', 'Share of frozen cases passed by the original supplied source.'),
+        ('A1 score', 'a1', 'First-attempt accuracy. Share of frozen cases passed by the first version submitted by the coder.'),
+        ('Accuracy', 'accuracy', 'Share of frozen cases passed by the last version evaluated.'),
+        ('First fix success', 'first_fix_success', 'One success if the first evaluated repair builds and passes every frozen test.'),
+    ]
+    grade_cells = ''.join(f'<tr><td>{name}</td><td>{display(grade[key])}</td><td>{definition}</td></tr>'
+                          for name, key, definition in grading_rows)
+    independent_section = ''
+    if metrics['independent_suite_scores']:
+        independent_rows = ''.join(
+            f'<tr><td>{int(row["round"])}</td><td>{escape(row["source_stage"])}</td>'
+            f'<td>{int(row["passed"])}/{int(row["total"])}</td><td>{row["case_accuracy"]:.1%}</td></tr>'
+            for row in metrics['independent_suite_scores'])
+        suite_title = 'Independent calculator suite'
+        scope_note = ''
+        if metrics.get('continuation'):
+            suite_title = 'Calculator regression suite'
+            scope_note = ('<p>Round 0 starts from the previous repair. The coder received the failed cases as feedback. '
+                          'Each subsequent round represents one submitted repair.</p>')
+        independent_section = f'''<h3>{suite_title}</h3>{scope_note}
+<p>Each saved source version ran the same fixed calculator cases. <a href="independent_grades.json">View per-case evidence</a>.</p>
+<table><tr><th>Round</th><th>Source</th><th>Cases passed</th><th>Case accuracy</th></tr>{independent_rows}</table>'''
+    kickback_cells = ''
+    for stage, key in [('Requirements draft', 'requirement_draft_kickbacks'),
+                       ('Test plan', 'test_plan_kickbacks'), ('Code', 'code_kickbacks')]:
+        for identifier, count in grade[key].items():
+            kickback_cells += f'<tr><td>{stage}</td><td>{escape(identifier)}</td><td>{count}</td></tr>'
+    grading_section = f'''<h2>Software grading</h2>{independent_section}<h3>Frozen agent test suite</h3>
+<table><tr><th>Metric</th><th>Score</th><th>Definition</th></tr>{grade_cells}</table>
+<h3>Kickbacks</h3><p>The reviewer returns requirement drafts by source block and test plans by requirement ID.
+Code counts one return per failing requirement per round sent back to the coder. Build-only failures have no requirement ID.</p>
+<table><tr><th>Stage</th><th>Block or requirement</th><th>Returns</th></tr>{kickback_cells}</table>'''
     review_rows = ''
     for name, key in [('Requirements review', 'requirements_review'), ('Test plan review', 'test_plan_review')]:
         review = feedback[key]
         review_rows += (f'<tr><td>{name}</td><td>{review["reviews"]}</td>'
                         f'<td>{review["revise_decisions"]}</td>'
                         f'<td>{display(review["revision_acceptance_rate"])}</td></tr>')
-    feedback_section = f'''<h2>Prompt processing and feedback</h2>
+    feedback_section = grading_section + f'''<h2>Prompt processing and feedback</h2>
 <p>Prompt excerpts processed: {display(feedback['prompt_excerpts_processed'])}. Excerpt processing records intake progress. Use independent requirement labels to measure content coverage.</p>
 <table><tr><th>Stage</th><th>Review decisions</th><th>Revise decisions</th><th>Accepted after revision</th></tr>{review_rows}</table>
 <p>Accepted after revision is the share of source blocks or test plans marked for revision that were later accepted by the reviewer.</p>'''
@@ -276,6 +365,13 @@ def generate(root, labels_path=None, ignore_labels=False):
     with (root/'metrics.csv').open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(['agent', 'metric', 'value', 'numerator', 'denominator', 'source', 'note'])
+        for key, value in metrics['grading'].items():
+            if 'denominator' in value:
+                writer.writerow(['system', key, value['value'], value['numerator'], value['denominator'],
+                                 value['source'], value['note']])
+            else:
+                for identifier, count in value.items():
+                    writer.writerow(['system', key, count, '', '', identifier, ''])
         for role, agent in metrics['agents'].items():
             for name, item in agent.items():
                 if name == 'quality':
@@ -312,7 +408,11 @@ def generate(root, labels_path=None, ignore_labels=False):
     requirements_labeled = [m['system']['independent_task_success'] for m in requirements_runs
                             if m['system'].get('independent_task_success') is not None]
     repaired = [m for m in pipeline_runs if m['system'].get('initial_pipeline_failure')]
+    first_fixes = [m['grading']['first_fix_success']['value'] for m in pipeline_runs if m.get('grading')
+                   and m['grading']['first_fix_success']['value'] is not None]
     summary = {'agent_transport': metrics['agent_transport'], 'runs': len(all_metrics), 'status_counts': dict(Counter(m['status'] for m in all_metrics)),
+        'first_fix_success_rate': rate(sum(x == 1 for x in first_fixes), len(first_fixes),
+            'Runs with an evaluated first repair'),
         'pipeline_success_rate': rate(sum(m['status']=='PASS' for m in pipeline_runs), len(pipeline_runs), 'all end-to-end runs'),
         'independent_task_success_rate': rate(sum(pipeline_labeled), len(pipeline_labeled), 'independently labeled end-to-end runs'),
         'task_label_coverage': rate(len(pipeline_labeled), len(pipeline_runs), 'annotation coverage'),
